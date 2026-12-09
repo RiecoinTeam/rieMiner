@@ -1077,9 +1077,7 @@ void Instance::_doCheckTask(Task task) {
 	
 	bool firstTestDone(false); // by GPU or Assembly Optimized Implementation
 	const auto nCandidates(task.check.nCandidates);
-#if defined(RIEMINERCUDA) || (defined(__SSE2__) && defined(__AVX2__))
 	std::vector<uint32_t> primalityResults;
-#endif
 #if defined(RIEMINERCUDA)
 	if (_gpuFermatTest) { // Test candidates + 0 primality with Nvidia GPU if available.
 		primalityResults = std::vector<uint32_t>(task.check.nCandidates, 0);
