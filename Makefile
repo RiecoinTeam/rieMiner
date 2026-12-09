@@ -86,26 +86,36 @@ testServer: rieMinerTestServer
 rieMinerTestServer: TestServer.cpp
 	$(CXX) -Wall -Wextra -std=c++20 $^ -o $@
 
-rieMiner: main.o Stella.o StratumClient.o GBTClient.o Client.o API.o tools.o
+rieMiner: main.o Stella.o CpuInfo.o StratumClient.o GBTClient.o Client.o API.o tools.o
 	$(CXX) $(CFLAGS) -o rieMiner $^ $(LIBS)
 
-rieMinerCuda: main.o StellaCuda.o StratumClient.o GBTClient.o Client.o API.o tools.o mod_1_4.o mod_1_2_avx.o mod_1_2_avx2.o fermatIspc.o fermatCuda.o primetest.o primetest512.o
+rieMinerCuda: main.o StellaCuda.o CpuInfo.o StratumClient.o GBTClient.o Client.o API.o tools.o mod_1_4.o mod_1_2_avx.o mod_1_2_avx2.o fermatIspc.o fermat28.o fermat28avx512.o fermat52.o fermatCuda.o primetest.o primetest512.o
 	$(CXX) $(CFLAGS) -L $(CUDA)/lib64 -o rieMiner $^ $(LIBS) -lcuda -lcudart
 
-rieMinerx64: main.o Stella.o StratumClient.o GBTClient.o Client.o API.o tools.o mod_1_4.o mod_1_2_avx.o mod_1_2_avx2.o fermatIspc.o primetest.o primetest512.o
+rieMinerx64: main.o Stella.o CpuInfo.o StratumClient.o GBTClient.o Client.o API.o tools.o mod_1_4.o mod_1_2_avx.o mod_1_2_avx2.o fermatIspc.o fermat28.o fermat28avx512.o fermat52.o primetest.o primetest512.o
 	$(CXX) $(CFLAGS) -o rieMiner $^ $(LIBS)
 
-rieMinerWin64: main.o Stella.o StratumClient.o GBTClient.o Client.o API.o tools.o mod_1_4_win.o mod_1_2_avx_win.o mod_1_2_avx2_win.o fermatIspc.o primetest_win.o primetest512_win.o
+rieMinerWin64: main.o Stella.o CpuInfo.o StratumClient.o GBTClient.o Client.o API.o tools.o mod_1_4_win.o mod_1_2_avx_win.o mod_1_2_avx2_win.o fermatIspc.o fermat28.o fermat28avx512.o fermat52.o primetest_win.o primetest512_win.o
 	$(CXX) $(CFLAGS) -o rieMiner $^ $(LIBS)
 
 main.o: main.cpp main.hpp Stella.hpp Client.hpp tools.hpp
 	$(CXX) $(CFLAGS) -c -o $@ -DversionShort=\"$(VER)\" -DversionString=\"rieMiner\ $(VER)\" main.cpp
 
-Stella.o: Stella.cpp Stella.hpp
+main.o Stella.o StellaCuda.o StratumClient.o GBTClient.o Client.o API.o: CpuInfo.hpp
+
+Stella.o: Stella.cpp Stella.hpp fermat28.hpp fermat52.hpp
 	$(CXX) $(CFLAGS) -c -o $@ Stella.cpp
 
-StellaCuda.o: Stella.cpp Stella.hpp
+StellaCuda.o: Stella.cpp Stella.hpp fermat28.hpp fermat52.hpp
 	$(CXX) $(CFLAGS) -c -o $@ Stella.cpp
+
+# Detection of the processor and its topology. Must be built for the baseline architecture like all the files without their own flags below.
+CpuInfo.o: CpuInfo.cpp CpuInfo.hpp
+	$(CXX) $(CFLAGS) -c -o $@ CpuInfo.cpp
+
+# The x64 binaries choose the instruction sets at run time, so the files using AVX2 or AVX-512 get their own flags (the general ones should only have -march=x86-64).
+fermat28.o: fermat28.cpp fermat28.hpp
+	$(CXX) $(CFLAGS) -mavx2 -c -o $@ fermat28.cpp
 
 StratumClient.o: StratumClient.cpp
 	$(CXX) $(CFLAGS) -c -o $@ StratumClient.cpp
@@ -178,3 +188,24 @@ primetest512.o: ispc/primetest512.s
 
 clean:
 	rm -rf *.o
+
+fermat52.o: fermat52.cpp fermat52.hpp
+	$(CXX) $(CFLAGS) -mavx512f -mavx512ifma -c -o $@ fermat52.cpp
+
+# Portable x64 builds: they run on any x86-64 processor and pick the code (AVX, AVX2, AVX-512 F, AVX-512 IFMA) and the settings at run time.
+# GMP and libstdc++ are linked statically, Curl dynamically. Linux: make portableLinux. Windows (Msys2 Ucrt64 shell): make portableWin64
+portableLinux: CFLAGS += -march=x86-64 -s
+portableLinux: LIBS := -pthread -Wl,-z,noexecstack -static-libgcc -static-libstdc++ -Wl,-Bstatic -lgmpxx -lgmp -Wl,-Bdynamic -lcurl
+portableLinux: rieMinerx64
+
+# Portable Arm64 Linux build (build it on an Arm64 machine): make portableLinuxArm64
+portableLinuxArm64: CFLAGS += -march=armv8-a -s
+portableLinuxArm64: LIBS := -pthread -Wl,-z,noexecstack -static-libgcc -static-libstdc++ -Wl,-Bstatic -lgmpxx -lgmp -Wl,-Bdynamic -lcurl
+portableLinuxArm64: rieMiner
+
+portableWin64: CFLAGS += -march=x86-64 -s
+portableWin64: LIBS := -static-libgcc -static-libstdc++ -Wl,-Bstatic -lgmpxx -lgmp -lwinpthread -Wl,-Bdynamic -lcurl -lws2_32 -lbcrypt -Wl,--image-base -Wl,0x10000000
+portableWin64: rieMinerWin64
+
+fermat28avx512.o: fermat28avx512.cpp fermat28.hpp
+	$(CXX) $(CFLAGS) -mavx512f -c -o $@ fermat28avx512.cpp

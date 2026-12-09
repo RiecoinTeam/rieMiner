@@ -23,6 +23,15 @@
 
 #define JOB_SIZE 16
 
+// The ISPC generated code follows the System V calling convention, where xmm6-xmm15 are scratch registers.
+// On Windows x64 they must be preserved by the callee, and the Windows prologue added by primetest_win.sed does not save them.
+// Declaring them as clobbered right after the call makes the compiler save and restore them in the calling function.
+#if defined(_WIN32) && defined(__x86_64__)
+#define CLOBBER_XMM6_TO_15 asm volatile("" : : : "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15")
+#else
+#define CLOBBER_XMM6_TO_15
+#endif
+
 const unsigned char  binvert_limb_table[128] = {
 	0x01, 0xAB, 0xCD, 0xB7, 0x39, 0xA3, 0xC5, 0xEF,
 	0xF1, 0x1B, 0x3D, 0xA7, 0x29, 0x13, 0x35, 0xDF,
@@ -143,6 +152,7 @@ void fermatTest(int N_Size, int listSize, uint32_t* M, uint32_t* is_prime, bool 
 		uint32_t shift = setup_fermat(N_Size, JOB_SIZE, M, MI, R);
 		if (use_avx512) ispc::fermat_test512(M, MI, R, is_prime, N_Size, shift);
 		else ispc::fermat_test(M, MI, R, is_prime, N_Size, shift);
+		CLOBBER_XMM6_TO_15;
 		M += JOB_SIZE*N_Size;
 		is_prime += JOB_SIZE;
 		listSize -= JOB_SIZE;

@@ -239,7 +239,8 @@ rieMiner proposes the following Modes depending on what you want to do. Use the 
 
 ### More options
 
-* `Threads`: number of threads used for mining, 0 to autodetect. Default: 0;
+* `Threads`: number of threads used for mining, 0 to autodetect (all the logical processors that the process may use: every processor group on Windows machines with more than 64 of them, and not more than what an affinity mask or a container Cpu limit allows). Default: 0;
+* `Affinity`: `Auto` or `Off`. With `Auto`, the mining threads are distributed over the processor groups on Windows machines with more than 64 logical processors, and nothing is done otherwise. `Off` never changes the affinity of the threads: before Windows 11/Server 2022 they then stay in the processor group in which the miner was started and the automatic thread count is the size of that group, which is the way to run one instance per group or per Numa node there (`start /node 0 rieMiner.exe` with `Affinity = Off`). On Windows 11/Server 2022 and later, a miner started in a single group (`start /node`, `start /affinity`) stays in it by itself. Default: Auto;
 * `PrimeTableLimit`: the prime table used for mining will contain primes up to the given number. Set to 0 to automatically calculate according to the current Difficulty. You can try a larger limit as this will reduce the ratio between the n-tuple and (n + 1)-tuple counts (but also the candidates/s rate). Reduce if you want to lower memory usage. Default: 0;
 * `SieveBits`: the size of the primorial factors table for the sieve is 2^SieveBits bits. 25 seems to be an optimal value, or 24 if there are many SieveWorkers. Though, if you have less than 8 MiB of L3 cache, you can try to decrement this value. Default: 25 if SieveWorkers <= 4, 24 otherwise;
 * `SieveIterations`: how many times the primorial factors table is reused for sieving. Increasing will decrease the frequency of new jobs, so less time would be "lost" in sieving, but this will also increase the memory usage. It is not clear however how this actually plays performance wise, 16 seems to be a good value. Default: 16;
@@ -255,6 +256,20 @@ rieMiner proposes the following Modes depending on what you want to do. Use the 
 * `APIPort`: sets the port to use for the rieMiner's API server. 0 to disable the API. Default : 0;
 * `KeepRunning`: if you need to continue running the miner even if you find a tuple in Search mode, set this to `Yes` Default : disabled.
 * `FermatTestDevice`: only for a Cuda Build, set this to `GPUn` to use GPU n for Fermat Tests, something else to use the CPU. Default: `GPU0`.
+
+### Processor detection
+
+x64 builds detect the processor at start and choose the code and the settings by themselves, so the same binary runs on any x86-64 processor:
+
+* instruction sets (AVX, AVX2, BMI2, AVX-512 F and IFMA), used only if the operating system enabled them too. The primality test is chosen accordingly: `fermat52` with AVX-512 IFMA, `fermat28avx512` with AVX-512, `fermat28` with AVX2, and GMP otherwise (much slower);
+* cores and threads, performance and efficiency cores, SMT, caches, Windows processor groups and Numa nodes (shown in the log);
+* limits of the process: affinity mask, and on Linux the Cgroup Cpu quota and memory limit (containers).
+
+What was detected and what was chosen (`Plan` line) is shown at start. `rieMiner --cpuinfo` only shows the detection and exits.
+
+For testing, the environment variable `RIEMINER_FERMAT` (`52`, `512`, `28`, `ispc` or `gmp`) forces a primality test that the processor supports, and `RIEMINER_CPUMASK` (list of `-avx512`, `-ifma`, `-avx2`, `-avx`, `-bmi2`) makes rieMiner behave as if the processor lacked these instruction sets.
+
+Portable builds (baseline x86-64, GMP and libstdc++ linked statically) are made with `make portableLinux` on Linux and `make portableWin64` in a Msys2 Ucrt64 shell on Windows.
 
 ## Interface
 

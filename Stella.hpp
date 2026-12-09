@@ -22,10 +22,18 @@
 #include <thread>
 #include <vector>
 
+#include "CpuInfo.hpp"
 #ifdef __SSE2__
 #include <immintrin.h>
-#ifdef __AVX2__
+#ifdef __x86_64__
+// x64 builds contain the code for every instruction set (AVX, AVX2, AVX-512 F, AVX-512 IFMA) and choose at run time what the processor and the operating system support.
+// So that the binary also starts on processors without AVX2, the code is built for the baseline x86-64 and only the functions marked with STELLA_TARGET_AVX2
+// (and the separately compiled fermat28/fermat28avx512/fermat52 files) may contain AVX2 or AVX-512 instructions.
+#define STELLA_X64
+#define STELLA_TARGET_AVX2 __attribute__((target("avx2")))
 #include "ispc/fermat.h"
+#include "fermat28.hpp"
+#include "fermat52.hpp"
 #endif
 #endif
 
@@ -42,18 +50,19 @@ using namespace std::string_literals;
 
 namespace Stella {
 class SysInfo {
-	std::string _os, _cpuArchitecture, _cpuBrand;
-	uint64_t _physicalMemory;
-	bool _avx, _avx2, _avx512;
+	std::string _os, _cpuArchitecture;
 public:
 	SysInfo();
 	std::string getOs() const {return _os;}
-	uint64_t getPhysicalMemory() const {return _physicalMemory;}
+	uint64_t getPhysicalMemory() const {return CpuInfo::effectiveRam();} // Physical memory, or the Cgroup memory limit if there is a smaller one (containers). 0 if unknown.
 	std::string getCpuArchitecture() const {return _cpuArchitecture;}
-	std::string getCpuBrand() const {return _cpuBrand;}
-	bool hasAVX() const {return _avx;}
-	bool hasAVX2() const {return _avx2;}
-	bool hasAVX512() const {return _avx512;}
+	std::string getCpuBrand() const {return CpuInfo::features().brand;}
+	// Instruction sets that can actually be used: supported by the processor and with their registers enabled by the operating system. See CpuInfo.hpp.
+	bool hasAVX() const {return CpuInfo::features().avx;}
+	bool hasAVX2() const {return CpuInfo::features().avx2;}
+	bool hasBMI2() const {return CpuInfo::features().bmi2;}
+	bool hasAVX512() const {return CpuInfo::features().avx512f;}
+	bool hasAVX512IFMA() const {return CpuInfo::features().avx512ifma;}
 };
 
 inline SysInfo sysInfo;
@@ -208,7 +217,7 @@ class Instance {
 		uint64_t v64[2];
 		__m128i m128;
 	};
-#ifdef __AVX2__
+#ifdef STELLA_X64
 	union ymmreg_t {
 		uint32_t v[8];
 		uint64_t v64[4];
@@ -286,6 +295,9 @@ class Instance {
 	};
 	
 	uint16_t _threads, _sieveWorkers;
+	bool _useAvx{false}, _useAvx2{false}; // Instruction sets used by the presieve and sieve code, decided in init from what the processor and the operating system support
+	int _fermatTest{-1}; // Fermat Test implementation, see fermatTestKind() in Stella.cpp
+	std::string _plan; // Summary of the settings chosen in init and where they come from
 #ifdef RIEMINERCUDA
 	bool _gpuFermatTest;
 	uint16_t _gpuFermatTestId;
@@ -352,9 +364,9 @@ class Instance {
 	void _processSieve6(uint64_t*, uint32_t*, uint64_t, const uint64_t);
 	void _processSieve7(uint64_t*, uint32_t*, uint64_t, const uint64_t);
 	void _processSieve8(uint64_t*, uint32_t*, uint64_t, const uint64_t);
-#ifdef __AVX2__
-	void _processSieve7_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
-	void _processSieve8_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
+#ifdef STELLA_X64
+	STELLA_TARGET_AVX2 void _processSieve7_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
+	STELLA_TARGET_AVX2 void _processSieve8_avx2(uint64_t*, uint32_t*, uint64_t, const uint64_t);
 	bool _testPrimesIspc(const std::array<uint32_t, maxCandidatesPerCheckTask>&, uint32_t[maxCandidatesPerCheckTask], const mpz_class&, mpz_class&);
 #endif
 #endif
@@ -424,6 +436,7 @@ public:
 	std::string paramsStr() const {
 		if (_inited) {
 			std::string str;
+			str += "\tPlan: "s + _plan + "\n"s;
 			str += "\tThreads: "s + std::to_string(_threads) + " ("s + std::to_string(_sieveWorkers) + " Sieve Worker(s))\n"s;
 #ifdef RIEMINERCUDA
 			if (_gpuFermatTest)
