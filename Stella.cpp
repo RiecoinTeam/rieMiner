@@ -4,65 +4,20 @@
 #include "Stella.hpp"
 
 namespace Stella {
-#if defined(__x86_64__) || defined(__i586__)
-#include <cpuid.h>
-#define CPUID
-#endif
-#if defined(__linux__)
-#include <sys/sysinfo.h>
-#elif defined(_WIN32)
-#include <sysinfoapi.h>
-#endif
-
-SysInfo::SysInfo() : _os("Unknown/Unsupported"), _cpuArchitecture("Unknown"), _cpuBrand("Unknown"), _physicalMemory(0ULL), _avx(false), _avx2(false), _avx512(false) {
+SysInfo::SysInfo() : _os("Unknown/Unsupported"), _cpuArchitecture("Unknown") {
 #if defined(__linux__)
 	_os = "Linux";
-	struct sysinfo si;
-	if (sysinfo(&si) == 0)
-		_physicalMemory = si.totalram;
 #elif defined(_WIN32)
 	_os = "Windows";
-	MEMORYSTATUSEX statex;
-	statex.dwLength = sizeof(statex);
-	if (GlobalMemoryStatusEx(&statex) != 0)
-		_physicalMemory = statex.ullTotalPhys;
 #endif
 #if defined(__x86_64__)
 	_cpuArchitecture = "x64";
-	_cpuBrand = "Unknown x64 CPU";
 #elif defined(__i386__)
 	_cpuArchitecture = "x86";
-	_cpuBrand = "Unknown x86 CPU";
 #elif defined(__aarch64__)
 	_cpuArchitecture = "Arm64";
-	_cpuBrand = "Unknown Arm64 CPU";
 #elif defined(__arm__)
 	_cpuArchitecture = "Arm";
-	_cpuBrand = "Unknown Arm32 CPU";
-#endif
-#if defined(CPUID)
-	if (__get_cpuid_max(0x80000004, nullptr)) {
-		uint32_t brand[64];
-		__get_cpuid(0x80000002, brand    , brand + 1, brand +  2, brand + 3);
-		__get_cpuid(0x80000003, brand + 4, brand + 5, brand +  6, brand + 7);
-		__get_cpuid(0x80000004, brand + 8, brand + 9, brand + 10, brand + 11);
-		_cpuBrand = reinterpret_cast<char*>(brand);
-	}
-	
-	uint32_t eax(0U), ebx(0U), ecx(0U), edx(0U);
-	__get_cpuid(0U, &eax, &ebx, &ecx, &edx);
-	if (eax >= 7) {
-		__get_cpuid(1U, &eax, &ebx, &ecx, &edx);
-		_avx = (ecx & (1 << 28)) != 0;
-		// Must do this with inline assembly as __get_cpuid is unreliable for level 7 and __get_cpuid_count is not always available.
-		//__get_cpuid_count(7, 0, &eax, &ebx, &ecx, &edx);
-		uint32_t level(7), zero(0);
-		asm ("cpuid\n\t"
-		    : "=a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx)
-		    : "0"(level), "2"(zero));
-		_avx2 = (ebx & (1 << 5)) != 0;
-		_avx512 = (ebx & (1 << 16)) != 0;
-	}
 #endif
 }
 
@@ -84,14 +39,48 @@ std::vector<uint64_t> generatePrimeTable(const uint64_t limit) {
 
 #ifdef __SSE2__
 #include "external/gmp_util.h"
+
+#ifdef STELLA_X64
+// Fermat Test implementation used for the candidates: 52 (AVX-512 IFMA, 52 bit limbs), 512 (AVX-512 F, 28 bit limbs), 28 (AVX2, 28 bit limbs), 0 (ISPC code, needs AVX2 and BMI2)
+// or -1 (GMP, for processors without AVX2 or when the operating system did not enable the AVX registers).
+// The fastest one that the processor supports is chosen. For benchmarking, another one can be forced with the environment variable RIEMINER_FERMAT (52, 512, 28, ispc or gmp);
+// a value that the processor does not support is ignored, with the warning returned in the string.
+static int fermatTestKind(std::string *warning = nullptr) {
+	const int best(sysInfo.hasAVX512IFMA() ? 52 : (sysInfo.hasAVX512() ? 512 : (sysInfo.hasAVX2() ? 28 : -1)));
+	const char* forced(std::getenv("RIEMINER_FERMAT"));
+	if (forced == nullptr) return best;
+	const std::string value(forced);
+	if (value == "gmp") return -1;
+	if (value == "ispc" && sysInfo.hasAVX2() && sysInfo.hasBMI2()) return 0;
+	if (value == "28" && sysInfo.hasAVX2()) return 28;
+	if (value == "512" && sysInfo.hasAVX512()) return 512;
+	if (value == "52" && sysInfo.hasAVX512IFMA()) return 52;
+	if (warning != nullptr)
+		*warning = "RIEMINER_FERMAT="s + value + " is unknown or not supported by this processor, ignored"s;
+	return best;
+}
+static std::string fermatTestName(const int kind) {
+	if (kind == 52) return "fermat52 (AVX-512 IFMA)"s;
+	if (kind == 512) return "fermat28avx512 (AVX-512 F)"s;
+	if (kind == 28) return "fermat28 (AVX2)"s;
+	if (kind == 0) return sysInfo.hasAVX512() ? "ISPC (AVX-512 F)"s : "ISPC (AVX2)"s;
+	return "GMP"s;
+}
+#endif
 extern "C" {
 	void rie_mod_1s_4p_cps(uint64_t *cps, uint64_t p);
 	mp_limb_t rie_mod_1s_4p(mp_srcptr ap, mp_size_t n, uint64_t ps, uint64_t cnt, uint64_t* cps);
-	mp_limb_t rie_mod_1s_2p_4times(mp_srcptr ap, mp_size_t n, uint32_t* ps, uint32_t cnt, uint64_t* cps, uint64_t* remainders);
-#ifdef __AVX2__
-	mp_limb_t rie_mod_1s_2p_8times(mp_srcptr ap, mp_size_t n, uint32_t* ps, uint32_t cnt, uint64_t* cps, uint64_t* remainders);
-#endif
+	mp_limb_t rie_mod_1s_2p_4times(mp_srcptr ap, mp_size_t n, uint32_t* ps, uint32_t cnt, uint64_t* cps, uint64_t* remainders); // Needs AVX
+	mp_limb_t rie_mod_1s_2p_8times(mp_srcptr ap, mp_size_t n, uint32_t* ps, uint32_t cnt, uint64_t* cps, uint64_t* remainders); // Needs AVX2
 }
+// The rie_mod_1s_2p_Ntimes assembly follows the System V calling convention and uses xmm6-xmm15 as scratch registers.
+// On Windows x64 they must be preserved by the callee, and the Windows prologue added by mod_1_2_avx_win.sed does not save them.
+// Declaring them as clobbered right after the call makes the compiler save and restore them in the calling function.
+#if defined(_WIN32) && defined(__x86_64__)
+#define CLOBBER_XMM6_TO_15 asm volatile("" : : : "xmm6", "xmm7", "xmm8", "xmm9", "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15")
+#else
+#define CLOBBER_XMM6_TO_15
+#endif
 #else
 uint64_t mulMod(const uint64_t a, const uint64_t b, const uint64_t c) { // (ab) % c without assembly optimizations
 #ifdef __SIZEOF_INT128__
@@ -119,14 +108,32 @@ void Instance::init(const Configuration &configuration) {
 		return;
 	}
 	
+	// By default, use every logical processor that the process is allowed to use: all the processor groups on Windows (machines with more than 64 logical processors),
+	// and not more than the affinity mask or the Cgroup Cpu quota allow (taskset, containers...). See CpuInfo.
 	_threads = configuration.threads;
+	std::string threadsSource("config"s);
 	if (_threads == 0) {
-		_threads = std::thread::hardware_concurrency();
-		if (_threads == 0) {
-			_initMessages.push_back("Could not detect number of Threads, setting to 1.\n"s);
-			_threads = 1;
+		uint32_t threads(CpuInfo::defaultThreads());
+		threadsSource = CpuInfo::defaultThreadsSource();
+		if (threads == 0) {
+			threads = std::thread::hardware_concurrency();
+			threadsSource = "auto"s;
 		}
+		if (threads == 0) {
+			_initMessages.push_back("Could not detect number of Threads, setting to 1.\n"s);
+			threads = 1;
+		}
+		_threads = std::min(threads, 65535U);
 	}
+	_useAvx = false;
+	_useAvx2 = false;
+	_fermatTest = -1;
+	std::string fermatTestWarning;
+#ifdef STELLA_X64
+	_useAvx = sysInfo.hasAVX();
+	_useAvx2 = sysInfo.hasAVX2();
+	_fermatTest = fermatTestKind(&fermatTestWarning);
+#endif
 	
 	_pattern = configuration.pattern;
 #ifdef RIEMINERCUDA
@@ -161,6 +168,7 @@ void Instance::init(const Configuration &configuration) {
 	
 	const auto initialBits(configuration.initialBits);
 	_sieveWorkers = configuration.sieveWorkers;
+	std::string sieveWorkersSource(_sieveWorkers == 0 ? "auto"s : "config"s);
 	const double primorialLog2Approx(static_cast<double>(configuration.initialTargetBits) - 40.);
 	if (_sieveWorkers == 0) {
 		double proportion(0.);
@@ -172,12 +180,35 @@ void Instance::init(const Configuration &configuration) {
 		else if (_pattern.size() == 5) proportion = std::exp(-0.0037*primorialLog2Approx);
 		else if (_pattern.size() == 4) proportion = std::exp(-0.0059*primorialLog2Approx);
 		if (proportion > 1.) proportion = 1.;
+#ifdef STELLA_X64
+		// The proportions above were tuned for the ISPC primality testing code. Without AVX-512, the Fermat Test using 28 bit limbs is used instead and completes the Check Tasks about twice as fast,
+		// so the Sieve Workers must take a larger share of the threads to produce enough candidates for the other ones (otherwise threads end up waiting for work).
+		// The ratio between sieving and checking is multiplied by 2.5 (benchmarked with an i9-14900K at Difficulty 1050: 4.3 blocks/day with 10 Sieve Workers out of 32 threads, 4.7-4.8 with 16 to 26).
+		// The same is done for the 28 bit limbs test using AVX-512 F (processors without IFMA), which could not be benchmarked on such a processor.
+		if (_fermatTest == 28 || _fermatTest == 512)
+			proportion = 2.5*proportion/(1. + 1.5*proportion);
+		// With AVX-512 IFMA, the Fermat Test using 52 bit limbs is used, which is faster still. Benchmarked at Difficulty 1165 with 8 threads of an EPYC 9V45, an EPYC 9V74 and
+		// a Xeon Platinum 8573C: 4 Sieve Workers gave 2.14, 1.39 and 1.26 blocks/day, against 1.84, 1.31 and 1.10 with 3, and 1.87, 1.28 and 1.05 with 5.
+		else if (_fermatTest == 52)
+			proportion = 2.8*proportion/(1. + 1.8*proportion);
+		// When mining (Solo or Pool), the Primorial is smaller than in the Benchmark Mode (776 bits instead of 1048 around Difficulty 1100), which makes the proportions above larger,
+		// but giving more than half of the threads to the sieve was slower. Measured on a pool at Difficulty 1105: 4 Sieve Workers out of 8 threads gave 2.20, 1.66 and 1.26 blocks/day
+		// with the processors above against 2.07, 1.44 and 1.13 with 5. With the 28 bit limbs test, 36, 40, 45, 48 and 58 Sieve Workers out of 96 threads of an EPYC 7763 gave
+		// 8.17, 8.15, 7.98, 7.73 and 6.98 blocks/day (5.70 with the ISPC code and its 36 Sieve Workers).
+		// With the ISPC code or GMP (processors without AVX2), the original proportions are kept.
+		const double proportionMax(_fermatTest == 52 ? 0.5 : 0.42);
+		if (_fermatTest > 0 && proportion > proportionMax)
+			proportion = proportionMax;
+#endif
 		_sieveWorkers = std::ceil(proportion*static_cast<double>(_threads));
 	}
+	const uint16_t sieveWorkersWanted(_sieveWorkers);
 	_sieveWorkers = std::min(static_cast<int>(_sieveWorkers), static_cast<int>(_threads) - 1);
 	_sieveWorkers = std::max(static_cast<int>(_sieveWorkers), 1);
 	_sieveWorkers = std::min(_sieveWorkers, maxSieveWorkers);
 	_sieveWorkers = std::min(static_cast<int>(_sieveWorkers), static_cast<int>(_primorialOffsets.size()));
+	if (_sieveWorkers != sieveWorkersWanted)
+		sieveWorkersSource += ", limited from "s + std::to_string(sieveWorkersWanted);
 	
 	_primeTableLimit = configuration.primeTableLimit;
 	if (_primeTableLimit == 0) {
@@ -264,6 +295,7 @@ void Instance::init(const Configuration &configuration) {
 	primes.clear();
 
 	_sieveBits = configuration.sieveBits;
+	const std::string sieveBitsSource(_sieveBits == 0 ? "auto"s : "config"s);
 	if (_sieveBits == 0) {
 		if (sysInfo.getCpuArchitecture() == "x64")
 			_sieveBits = _sieveWorkers <= 4 ? 25 : 24;
@@ -275,6 +307,14 @@ void Instance::init(const Configuration &configuration) {
 	_sieveIterations = configuration.sieveIterations;
 	if (_sieveIterations == 0)
 		_sieveIterations = 16;
+	_plan = ""s;
+#ifdef STELLA_X64
+	_plan += "Fermat "s + fermatTestName(_fermatTest) + ", sieve "s + (_useAvx2 ? "AVX2"s : (_useAvx ? "SSE2 + AVX presieve"s : "SSE2"s)) + ", "s;
+#endif
+	_plan += "Threads "s + std::to_string(_threads) + " ("s + threadsSource + "), SieveWorkers "s + std::to_string(_sieveWorkers) + " ("s + sieveWorkersSource + "), SieveBits "s
+	      + std::to_string(_sieveBits) + " ("s + sieveBitsSource + "), Affinity "s + CpuInfo::threadPlacementDescription();
+	if (!fermatTestWarning.empty())
+		_plan += "\n\tWarning: "s + fermatTestWarning;
 	_factorMax = _sieveIterations*_sieveSize;
 	
 	// The primorial times the maximum factor should be smaller than the allowed limit for the target offset.
@@ -323,6 +363,7 @@ void Instance::init(const Configuration &configuration) {
 	std::thread threads[_threads];
 	for (uint16_t j(0) ; j < _threads ; j++) {
 		threads[j] = std::thread([&, j]() {
+			CpuInfo::applyThreadPlacement(j, _threads);
 			mpz_class modularInverse, prime;
 			const uint64_t endIndex(std::min(_primorialNumber + (j + 1)*blockSize, _nPrimes));
 			for (uint64_t i(_primorialNumber + j*blockSize) ; i < endIndex ; i++) {
@@ -470,12 +511,14 @@ void Instance::_doPresieveTask(const Task &task) {
 #ifdef __SSE2__
 	const uint64_t precompLimit(_modPrecompute.size()), tupleSize(_pattern.size());
 	uint64_t avxLimit(0);
-#ifdef __AVX2__
-	const uint64_t avxWidth(8);
+	// Remainders of the first candidate by several primes at once, if the processor allows it: 8 with AVX2, 4 with AVX.
+#ifdef STELLA_X64
+	const bool useAvx2(_useAvx2);
+	const uint64_t avxWidth(useAvx2 ? 8 : 4);
 #else
 	const uint64_t avxWidth(4);
 #endif
-	if (sysInfo.hasAVX()) {
+	if (_useAvx) {
 		avxLimit = nPrimesTo2p32 - avxWidth;
 		avxLimit -= (avxLimit - firstPrimeIndex) & (avxWidth - 1);  // Must be enough primes in range to use AVX
 	}
@@ -516,11 +559,13 @@ void Instance::_doPresieveTask(const Task &task) {
 						ps32[j] = static_cast<uint32_t>(_primes32[i + j]) << cnt;
 						nextRemainder[j] = _modularInverses32[i + j];
 					}
-#ifdef __AVX2__
-					rie_mod_1s_2p_8times(firstCandidate.get_mpz_t()->_mp_d, firstCandidate.get_mpz_t()->_mp_size, &ps32[0], cnt, &_modPrecompute[i], &nextRemainder[0]);
-#else
-					rie_mod_1s_2p_4times(firstCandidate.get_mpz_t()->_mp_d, firstCandidate.get_mpz_t()->_mp_size, &ps32[0], cnt, &_modPrecompute[i], &nextRemainder[0]);
+#ifdef STELLA_X64
+					if (useAvx2)
+						rie_mod_1s_2p_8times(firstCandidate.get_mpz_t()->_mp_d, firstCandidate.get_mpz_t()->_mp_size, &ps32[0], cnt, &_modPrecompute[i], &nextRemainder[0]);
+					else
 #endif
+						rie_mod_1s_2p_4times(firstCandidate.get_mpz_t()->_mp_d, firstCandidate.get_mpz_t()->_mp_size, &ps32[0], cnt, &_modPrecompute[i], &nextRemainder[0]);
+					CLOBBER_XMM6_TO_15;
 					haveRemainder = true;
 					fp = nextRemainder[0];
 					nextRemainderIndex = 1;
@@ -792,8 +837,8 @@ void Instance::_processSieve8(uint64_t *factorsTable, uint32_t* factorsToElimina
 	_endSieveCache(factorsTable, sieveCache);
 }
 
-#ifdef __AVX2__
-void Instance::_processSieve7_avx2(uint64_t *factorsTable, uint32_t* factorsToEliminate, uint64_t firstPrimeIndex, const uint64_t lastPrimeIndex) { // Assembly optimized sieving for 7-tuples by Michael Bell
+#ifdef STELLA_X64
+STELLA_TARGET_AVX2 void Instance::_processSieve7_avx2(uint64_t *factorsTable, uint32_t* factorsToEliminate, uint64_t firstPrimeIndex, const uint64_t lastPrimeIndex) { // Assembly optimized sieving for 7-tuples by Michael Bell
 	assert(_pattern.size() == 7);
 	std::array<uint32_t, sieveCacheSize> sieveCache{0};
 	uint64_t sieveCachePos(0);
@@ -856,7 +901,7 @@ void Instance::_processSieve7_avx2(uint64_t *factorsTable, uint32_t* factorsToEl
 	_endSieveCache(factorsTable, sieveCache);
 }
 
-void Instance::_processSieve8_avx2(uint64_t *factorsTable, uint32_t* factorsToEliminate, uint64_t firstPrimeIndex, const uint64_t lastPrimeIndex) { // Assembly optimized sieving for 8-tuples by Michael Bell
+STELLA_TARGET_AVX2 void Instance::_processSieve8_avx2(uint64_t *factorsTable, uint32_t* factorsToEliminate, uint64_t firstPrimeIndex, const uint64_t lastPrimeIndex) { // Assembly optimized sieving for 8-tuples by Michael Bell
 	assert(_pattern.size() == 8);
 	std::array<uint32_t, sieveCacheSize> sieveCache{0};
 	uint64_t sieveCachePos(0);
@@ -938,18 +983,16 @@ void Instance::_doSieveTask(Task task) {
 #ifdef __SSE2__
 	if (_pattern.size() == 6)
 		_processSieve6(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
-	else if (_pattern.size() == 7)
-#ifdef __AVX2__
+#ifdef STELLA_X64
+	else if (_pattern.size() == 7 && _useAvx2)
 		_processSieve7_avx2(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
-#else
-		_processSieve7(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
-#endif
-	else if (_pattern.size() == 8)
-#ifdef __AVX2__
+	else if (_pattern.size() == 8 && _useAvx2)
 		_processSieve8_avx2(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
-#else
-		_processSieve8(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
 #endif
+	else if (_pattern.size() == 7)
+		_processSieve7(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
+	else if (_pattern.size() == 8)
+		_processSieve8(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
 	else
 		_processSieve(sieve.factorsTable, sieve.factorsToEliminate, firstPrimeIndex, _primesIndexThreshold);
 #else
@@ -1016,8 +1059,8 @@ bool isPrimeFermat(const mpz_class& n) {
 	return r == 1;
 }
 
-// CPU Assembly optimized Fermat Test by Michael Bell
-#if defined(__SSE2__) && defined(__AVX2__)
+// CPU Assembly optimized Fermat Test by Michael Bell, and the tests using 28 and 52 bit limbs
+#ifdef STELLA_X64
 bool Instance::_testPrimesIspc(const std::array<uint32_t, maxCandidatesPerCheckTask> &factorOffsets, uint32_t primalityResults[maxCandidatesPerCheckTask], const mpz_class &candidateStart, mpz_class &candidate) {
 	uint32_t M[maxCandidatesPerCheckTask*MAX_N_SIZE], bits(0), N_Size;
 	uint32_t *mp(&M[0]);
@@ -1032,6 +1075,17 @@ bool Instance::_testPrimesIspc(const std::array<uint32_t, maxCandidatesPerCheckT
 		memcpy(mp, candidate.get_mpz_t()->_mp_d, N_Size*4);
 		mp += N_Size;
 	}
+	// With AVX-512 IFMA, the test using 52 bit limbs is the fastest one. Without AVX-512, the test using 28 bit limbs and delayed carries is about 1.6 times faster than the ISPC AVX2 code.
+	const int kind(_fermatTest);
+	if (kind == 52 && fermatTest52(N_Size, maxCandidatesPerCheckTask, M, primalityResults))
+		return true;
+	if (kind == 512 && fermatTest28Avx512(N_Size, maxCandidatesPerCheckTask, M, primalityResults))
+		return true;
+	if (kind == 28 && fermatTest28(N_Size, maxCandidatesPerCheckTask, M, primalityResults))
+		return true;
+	// ISPC code, as a fallback for the numbers that the tests above do not support (or if asked with RIEMINER_FERMAT). It needs AVX2 and BMI2, and at least 6 words.
+	if (!_useAvx2 || !sysInfo.hasBMI2() || N_Size < 6)
+		return false; // The caller then uses GMP
 	fermatTest(N_Size, maxCandidatesPerCheckTask, M, primalityResults, sysInfo.hasAVX512());
 	return true;
 }
@@ -1077,17 +1131,15 @@ void Instance::_doCheckTask(Task task) {
 	
 	bool firstTestDone(false); // by GPU or Assembly Optimized Implementation
 	const auto nCandidates(task.check.nCandidates);
-#if defined(RIEMINERCUDA) || (defined(__SSE2__) && defined(__AVX2__))
 	std::vector<uint32_t> primalityResults;
-#endif
 #if defined(RIEMINERCUDA)
 	if (_gpuFermatTest) { // Test candidates + 0 primality with Nvidia GPU if available.
 		primalityResults = std::vector<uint32_t>(task.check.nCandidates, 0);
 		firstTestDone = _testPrimesCuda(task.check.factorOffsets, primalityResults, candidateStart, candidate, _gpuFermatTestId);
 	}
 #endif
-#if defined(__SSE2__) && defined(__AVX2__)
-	if (!firstTestDone && task.check.nCandidates == maxCandidatesPerCheckTask) { // Test candidates + 0 primality with assembly optimizations if possible.
+#ifdef STELLA_X64
+	if (!firstTestDone && _fermatTest >= 0 && task.check.nCandidates == maxCandidatesPerCheckTask) { // Test candidates + 0 primality with assembly optimizations if possible.
 		primalityResults = std::vector<uint32_t>(maxCandidatesPerCheckTask, 0);
 		firstTestDone = _testPrimesIspc(task.check.factorOffsets, primalityResults.data(), candidateStart, candidate);
 	}
@@ -1150,6 +1202,7 @@ void Instance::_doCheckTask(Task task) {
 void Instance::_doTasks(const uint16_t id) { // Worker Threads run here until the miner is stopped
 	// Thread initialization.
 	threadId = id;
+	CpuInfo::applyThreadPlacement(id, _threads);
 	factorsCache = new uint64_t*[_sieveWorkers];
 	factorsCacheCounts = new uint64_t*[_sieveWorkers];
 	for (int i(0) ; i < _sieveWorkers ; i++) {
